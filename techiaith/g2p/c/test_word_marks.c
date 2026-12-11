@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { N_WORD_MARK_ROWS = 245 };
+enum { N_WORD_MARK_ROWS = 256 };
 
 static void unescape(char *s) {
     char *w = s;

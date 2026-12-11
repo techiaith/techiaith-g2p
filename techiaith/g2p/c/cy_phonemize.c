@@ -503,6 +503,24 @@ CyPhonemizer *cyp_create(const char *core_dir, const char *english_mode) {
      * file is not the same G2P, and data_version says so. */
     lang_prior_load(p, core_dir);
 
+    /* Corrections to upstream CMUdict -- mirrors english_g2p._EN_PRON_OVERRIDE, where the
+     * reasoning lives (CMUdict has "rine-forest"). Inserted BEFORE the lexicon so wmap_put's
+     * keep-first rule makes them win; tokens are the lexicon file's own, stress included. */
+    static const struct { const char *word; const char *toks[16]; } EN_OVERRIDE[] = {
+        {"rainforest",  {"ɹ", "ˈ", "ei", "n", "f", "oo", "ɹ", "@", "s", "t", NULL}},
+        {"rainforests", {"ɹ", "ˈ", "ei", "n", "f", "oo", "ɹ", "@", "s", "t", "s", NULL}},
+        {NULL, {NULL}},
+    };
+    for (int i = 0; EN_OVERRIDE[i].word; i++) {
+        int32_t oids[16];
+        int k = 0, bad = 0;
+        for (int t = 0; EN_OVERRIDE[i].toks[t]; t++) {
+            int id = tok_lookup(p, EN_OVERRIDE[i].toks[t]);
+            if (id < 0) { bad = 1; break; }
+            oids[k++] = id;
+        }
+        if (!bad && k > 0) wmap_put(p->eng, EN_OVERRIDE[i].word, oids, k);
+    }
     /* native English lexicon + fold map */
     snprintf(path, sizeof(path), "%s/data/english/cmudict_native.dict", core_dir);
     load_native_english(p, path, p->eng);
@@ -1110,6 +1128,14 @@ static int word_ids(CyPhonemizer *p, const char *s, int lang_en, const char *pos
  * because _segment's own .lower() is folded into that pass here.
  * lang: CYP_LANG_AUTO (sentence-level routing), CYP_LANG_CY, or CYP_LANG_EN.
  * Returns the token count, or -1 on overflow / bad lang. */
+/* A shared word this English (3 nats) switches inside an English island -- mirrors
+ * bangor_g2p._ISLAND_SWITCH. */
+#define ISLAND_SWITCH 48
+/* A word only the English lexicon knows (mirrors the english_only test in _english_islands). */
+static int english_only(const CyPhonemizer *p, const char *w) {
+    return wmap_lookup(p->eng, w) != NULL && wmap_lookup(p->welsh, w) == NULL;
+}
+
 /* flat == NULL: SCORE ONLY -- tokenize, put the routing score into *score_out, emit nothing.
  * That is how segments_flat scores one sentence with exactly the tokeniser the emission
  * uses (mirrors BangorG2P._routing_words + _lang_counts). */
@@ -1310,6 +1336,45 @@ static int phonemize_flat_ex(CyPhonemizer *p, const char *ntext, int lang,
         else lang_en = score <= -LP_MIN;
     }
 
+    /* English stretches inside a Welsh-context sentence, native mode only -- mirrors
+     * bangor_g2p._english_islands, where the reasoning lives. isl[ti] = 1 reads word ti in
+     * English context. A run is consecutive words with weight <= 0 inside one clause:
+     * punctuation on either side of a word, a non-word token, or a dropped letterless token
+     * (gap_before, which Python keeps as a segment) ends it. */
+    static unsigned char isl[16384];
+    memset(isl, 0, (size_t)nt);
+    if (p->english_mode && !lang_en) {
+        static int rk[16384], rw[16384];
+        int rn = 0;
+        for (int ti = 0; ti <= nt; ti++) {
+            const char *c = ti < nt ? toks[ti].core : "";
+            int word = ti < nt && *c && has_letter(c) && !strstr(c, AJOIN);
+            int w = word ? lang_weight(p, c) : 0;
+            int close_before = !word || toks[ti].nlead > 0 || toks[ti].gap_before || w > 0;
+            if (close_before || (rn && toks[rk[rn - 1]].ntrail > 0)) {
+                /* close the run: trim neutral ends, then count */
+                int lo = 0, hi = rn;
+                while (lo < hi && rw[lo] == 0) lo++;
+                while (hi > lo && rw[hi - 1] == 0) hi--;
+                int neg = 0, anchor = 0;
+                for (int i = lo; i < hi; i++)
+                    if (rw[i] < 0) { neg++; if (english_only(p, toks[rk[i]].core)) anchor = 1; }
+                if (neg >= 2 && anchor)
+                    for (int i = lo; i < hi; i++) {
+                        if (rw[i] >= 0 || !strcmp(toks[rk[i]].core, "be")) continue;  /* _ISLAND_KEEP */
+                        /* strong in itself, or between two strong English-only words */
+                        if (rw[i] <= -ISLAND_SWITCH ||
+                            (i > lo && i < hi - 1
+                             && rw[i - 1] <= -ISLAND_SWITCH && english_only(p, toks[rk[i - 1]].core)
+                             && rw[i + 1] <= -ISLAND_SWITCH && english_only(p, toks[rk[i + 1]].core)))
+                            isl[rk[i]] = 1;
+                    }
+                rn = 0;
+            }
+            if (word && w <= 0) { rk[rn] = ti; rw[rn] = w; rn++; }
+        }
+    }
+
     /* solo vowel: the whole utterance is a single vowel keystroke (mirrors
      * bangor_g2p's `len(words) == 1 and words[0] in _CY_VOWEL_SOLO`) — exactly one
      * non-empty core, and that core is one of the seven vowel letters. A one-letter
@@ -1426,7 +1491,7 @@ static int phonemize_flat_ex(CyPhonemizer *p, const char *ntext, int lang,
                     const char *nt = pos_tags[tok_widx[ti] + 1];
                     if (nt && (!strcmp(nt, "NOUN") || !strcmp(nt, "PROPN"))) tpos = "ADJ";
                 }
-                wn = word_ids(p, s, lang_en, tpos, wbuf, 2048); wids = wbuf;
+                wn = word_ids(p, s, lang_en || isl[ti], tpos, wbuf, 2048); wids = wbuf;
             }
             if (wn < 0) wn = 0;
         }

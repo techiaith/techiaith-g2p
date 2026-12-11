@@ -43,6 +43,18 @@ _CONS = {"b": "b", "c": "k", "d": "d", "f": "f", "g": "g", "h": "hh", "j": "jh",
          "t": "t", "v": "v", "w": "w", "x": "ks", "z": "z"}
 _VOWELS = set("aeiouy")
 
+# Corrections to upstream CMUdict, applied over the loaded lexicon. They live in code rather
+# than in cmudict_native.dict for the reason bangor_g2p._CY_PRON_OVERRIDE does: data_version
+# hashes the dictionary files, and fixing one wrong entry should not force every model config
+# to move. Mirrored by EN_OVERRIDE[] in c/cy_phonemize.c; the differential fuzz fails if the
+# two tables drift apart.
+_EN_PRON_OVERRIDE: Dict[str, List[str]] = {
+    # CMUdict has R AY1 N ("rine-forest") for these two, where every other rain- word is
+    # R EY1 N. The owner heard it wrong in all three models, 2026-11-07.
+    "rainforest":  ["ɹ", STRESS, "ei", "n", "f", "oo", "ɹ", "@", "s", "t"],
+    "rainforests": ["ɹ", STRESS, "ei", "n", "f", "oo", "ɹ", "@", "s", "t", "s"],
+}
+
 
 def english_lts(word: str) -> List[str]:
     """Rough rule-based English G2P -> native phones (OOV fallback only)."""
@@ -109,6 +121,11 @@ class EnglishG2P:
                 continue
             word, toks = line.split("\t")
             self.lex[word] = toks.split(" ")
+        # A correction for a word the lexicon lacks would ADD a word, changing which words
+        # count as English for routing -- that is not a correction, so it is refused.
+        for word, toks in _EN_PRON_OVERRIDE.items():
+            assert word in self.lex, f"English override for {word!r}, which is not in the lexicon"
+            self.lex[word] = list(toks)
         self.fold_map: Dict[str, List[str]] = json.loads(
             Path(id_map_path).read_text(encoding="utf-8")
         )["english_fold"]

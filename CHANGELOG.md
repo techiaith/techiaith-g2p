@@ -2,6 +2,30 @@
 
 All notable changes to `techiaith-g2p` are documented in this file.
 
+## [1.5.1] — 2026-12-11
+
+Code only: `data_version` stays `718542836d1dcbdd` (no data file and no emission policy changes),
+so the published models' configs do not move. Golden corpora at the end of this section:
+`bilingual_golden_(native|accented).tsv` 161 rows each, `segments_golden.tsv` 203,
+`word_marks_golden.tsv` 256 (11 new cases each).
+
+### Fixed
+- **English inside a Welsh sentence no longer reads its shared words in Welsh** (native mode).
+  "Mae'r app yn wych, ond the battery is terrible." routes Welsh as a whole, so every word both
+  lexicons know took its Welsh reading: "the" /θeː/, "is" /iːs/ (below), "for" /vɔr/, "now". The
+  owner heard "is" come out Welsh in every November 2026 model. `_english_islands` (the island
+  pass in C `phonemize_flat_ex`) finds runs of English-weighted words inside a clause that include at least
+  two English-weighted words and one word only the English lexicon knows, and reads the strongly
+  English words in them (weight ≤ −48, `_ISLAND_SWITCH`) in English, plus a weaker one standing
+  between two strong English-only words ("she works in"). Names (−1 to −30: Jones, Evans, David)
+  and Welsh "a"/"i" (0) keep their Welsh readings, as does colloquial "be" (`_ISLAND_KEEP`); a
+  shared word among Welsh words ("yn is na", "y to") is never an island. Over the 14,532 unique
+  training sentences of the bu_tts voices, 16 change, all English stretches ("The Office", "London
+  Bridge is falling down", "My Fair Lady"); Python and C agree on all of them in both modes.
+- **"rainforest" / "rainforests" read "rine-forest".** CMUdict has `R AY1 N` for these two where
+  every other rain- word has `R EY1 N`. Corrected in code (`english_g2p._EN_PRON_OVERRIDE`, C
+  `EN_OVERRIDE`), not in `cmudict_native.dict`, so `data_version` does not move.
+
 ## [1.5.0] — 2026-11-03
 
 Code only: `data_version` stays `718542836d1dcbdd` (no data file and no emission policy changes).

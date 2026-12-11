@@ -66,6 +66,10 @@ _ALPHA_RUN = re.compile(r"[^\W\d_]+(?:['\u2019][^\W\d_]+)*")   # "mae'r", "o'clo
 _PRIOR_FALLBACK = 16       # a word in neither corpus: +-1 nat (x16) from dictionary exclusivity
 _PRIOR_STRONG = 32         # |weight| from which a word is strong evidence (clause splitting)
 _PRIOR_MIN = 8             # |score| below this (half a nat) is no decision: "ab" at -6 must not flip
+_ISLAND_SWITCH = 48        # 3 nats: a shared word this English switches inside an English island
+# Strongly English shared words that are also everyday spoken Welsh: "be" is colloquial "beth"
+# ("be ma ...", "dydi be odd ..."), so it keeps its Welsh reading even inside an island.
+_ISLAND_KEEP = frozenset({"be"})
 _WELSH_LETTERS = frozenset({"ch", "dd", "ff", "ng", "ll", "ph", "rh", "th"})
 _LETTER_WORDS = frozenset({"o", "y"})   # the letters that are words: Welsh "of", "the"
 # Text STRUCTURE (docs/text-structure-programme.md §3). A sentence ends at a run of . ! ? … before
@@ -1065,6 +1069,81 @@ class BangorG2P:
                 out.append((lead if i == 0 else "", part, trail if i == last else ""))
         return out
 
+    def _english_islands(self, segments) -> set:
+        """Indexes of the segments that read as English inside a Welsh-context sentence.
+
+        A Welsh sentence with an English stretch in it ("Mae'r app yn wych, ond the battery is
+        terrible.") routes Welsh as a whole, and a word BOTH lexicons know then takes its Welsh
+        reading: "the" became Welsh /θeː/, "is" Welsh /iːs/ (below), "for" /vɔr/. The owner heard
+        "is" come out Welsh in every model, 2026-11-07. The English-only words around them
+        ("battery", "terrible") were already English, per word, in _word_tokens.
+
+        An island is a run of consecutive words inside one clause -- punctuation on either side
+        of a word, or a token that is not a word, ends it -- whose prior weights are all English
+        (< 0) or neutral (0), trimmed to start and end on an English-weighted word. It counts
+        only with at least two English-weighted words, at least one of them a word ONLY the
+        English lexicon knows. That anchor is what keeps Welsh prose safe: a shared word with an
+        English-leaning weight between Welsh words ("o dan y to", "yn is na") is a run of one,
+        and two of them side by side still need an unambiguous English word next to them.
+
+        Inside an island only the STRONGLY English words switch (weight <= -_ISLAND_SWITCH):
+        the function words, which is where the defect was. The first version switched every
+        word in the island and, over the 14,532 training sentences, also anglicised the Welsh
+        surnames and first names that run together in Welsh prose ("Bethan Mair Hughes a Bet
+        Jones": Jones /dʒoːns/ -> /dʒoʊnz/, weight -18) and the Welsh "a" between English names
+        ("Mike, Jim a Kelly", weight 0). Names sit at -1 to -30; the function words at -64.
+        A weaker English-weighted word also switches when BOTH its neighbours are strongly
+        English, English-only words ("she works in", "my fair lady"): a name between two of
+        those is rare, a verb between an English pronoun and preposition is not. The neighbours
+        must be strong as well as English-only, or the spoken URL "bbc dot co dot uk" (bbc -14)
+        read its middle "dot" in English and the other two in Welsh. _ISLAND_KEEP lists the strongly
+        English words that are also everyday spoken Welsh. Mirrored by the island pass in
+        phonemize_flat_ex, c/cy_phonemize.c."""
+        out: set = set()
+        run: List[Tuple[int, int]] = []          # (segment index, weight)
+
+        def english_only(k: int) -> bool:
+            return (self.english.lookup(segments[k][1]) is not None
+                    and self.lexicon.lookup_welsh(segments[k][1]) is None)
+
+        def strong_english(entry: Tuple[int, int]) -> bool:
+            return entry[1] <= -_ISLAND_SWITCH and english_only(entry[0])
+
+        def close() -> None:
+            lo, hi = 0, len(run)
+            while lo < hi and run[lo][1] == 0:
+                lo += 1
+            while hi > lo and run[hi - 1][1] == 0:
+                hi -= 1
+            kept = run[lo:hi]
+            if sum(1 for _k, w in kept if w < 0) >= 2 and any(
+                    w < 0 and english_only(k) for k, w in kept):
+                for i, (k, w) in enumerate(kept):
+                    if segments[k][1] in _ISLAND_KEEP or w >= 0:
+                        continue
+                    if (w <= -_ISLAND_SWITCH or (0 < i < len(kept) - 1
+                                                 and strong_english(kept[i - 1])
+                                                 and strong_english(kept[i + 1]))):
+                        out.add(k)
+            run.clear()
+
+        for k, (lead, core, trail) in enumerate(segments):
+            word = (bool(core) and any(c.isalpha() for c in core)
+                    and ACRONYM_JOIN not in core)
+            if lead or not word:
+                close()
+            if not word:
+                continue
+            w = self._word_weight(core)
+            if w > 0:
+                close()
+                continue
+            run.append((k, w))
+            if trail:
+                close()
+        close()
+        return out
+
     def phonemize(self, text: str, on_oov: str = "raise",
                   lang: Optional[str] = None) -> List[str]:
         if lang not in (None, "cy", "en"):
@@ -1102,6 +1181,12 @@ class BangorG2P:
         # (found 2026-09-07 on "Croeso - Welcome, 1 o 3 – 1 of 3": two dashes flipped Python
         # to Welsh while C said English).
         lang = lang or self._sentence_lang(self._routing_words_of(segments))
+        # English stretches inside a Welsh sentence (native mode only: accented mode has one set
+        # of tables and no per-word language choice to make). An explicit lang="cy" gets them
+        # too: Welsh context already sends English-only words to English per word, and an island
+        # is that same rule extended to the shared words standing among them.
+        islands = (self._english_islands(segments)
+                   if self.english_mode == "native" and lang == "cy" else set())
         # a single isolated vowel keystroke (the whole utterance is one vowel letter)
         solo_vowel = len(words) == 1 and words[0] in _CY_VOWEL_SOLO
 
@@ -1131,7 +1216,7 @@ class BangorG2P:
 
         tokens: List[str] = []
         word_i = -1
-        for lead, core, trail in segments:
+        for seg_i, (lead, core, trail) in enumerate(segments):
             piece: List[str] = list(lead)
             if core:
                 word_i += 1        # tracks `words`, which counted every non-empty core
@@ -1147,8 +1232,9 @@ class BangorG2P:
                 elif (core == "live" and pos_tags is not None and word_i + 1 < len(pos_tags)
                       and pos_tags[word_i + 1] in ("NOUN", "PROPN")):
                     pos = "ADJ"
-                word_toks = self._word_tokens(core, on_oov, lang, solo_vowel=solo_vowel,
-                                              pos=pos)
+                word_toks = self._word_tokens(core, on_oov,
+                                              "en" if seg_i in islands else lang,
+                                              solo_vowel=solo_vowel, pos=pos)
                 if word_toks:
                     piece.extend(word_toks)
             piece.extend(trail)

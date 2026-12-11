@@ -12,7 +12,7 @@ from techiaith.g2p.bangor_g2p import BangorG2P, Segment, WordMark
 REPO = Path(__file__).resolve().parent.parent
 C_DIR = REPO / "techiaith" / "g2p" / "c"
 GOLDEN = C_DIR / "word_marks_golden.tsv"
-N_GOLDEN_ROWS = 245                      # test_word_marks.c N_WORD_MARK_ROWS; update together
+N_GOLDEN_ROWS = 256                      # test_word_marks.c N_WORD_MARK_ROWS; update together
 
 
 @pytest.fixture(scope="module")
